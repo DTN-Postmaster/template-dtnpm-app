@@ -42,9 +42,9 @@ struct Args {
     #[arg(short, long)]
     keystore: Option<PathBuf>,
 
-    /// BPSec verification policy: strict, warn, or ignore
-    #[arg(long, default_value = "strict")]
-    verify_policy: String,
+    /// BPSec verification policy: strict, warn, or ignore (overrides config if specified; default: strict)
+    #[arg(long, ignore_case = true, value_parser = ["strict", "warn", "ignore"])]
+    verify_policy: Option<String>,
 
     /// Explicitly allow unsigned/unauthenticated bundles under strict policy
     #[arg(long)]
@@ -96,6 +96,42 @@ fn load_config(path_opt: Option<&Path>) -> anyhow::Result<AppConfig> {
     Ok(cfg)
 }
 
+fn parse_verify_policy(policy: &str) -> anyhow::Result<VerifyPolicy> {
+    match policy.to_ascii_lowercase().as_str() {
+        "strict" => Ok(VerifyPolicy::Strict),
+        "warn" => Ok(VerifyPolicy::Warn),
+        "ignore" => Ok(VerifyPolicy::Ignore),
+        _ => {
+            anyhow::bail!(
+                "Invalid verify_policy '{policy}', expected 'strict', 'warn', or 'ignore'"
+            )
+        }
+    }
+}
+
+fn resolve_config(args: &Args) -> anyhow::Result<(AppConfig, VerifyPolicy)> {
+    let mut config = load_config(args.config.as_deref())?;
+    if let Some(ref svc) = args.service {
+        config.service_name = svc.clone();
+    }
+    if args.allow_unauthenticated {
+        config.allow_unauthenticated = true;
+    }
+    if let Some(ref policy) = args.verify_policy {
+        config.verify_policy = policy.clone();
+    }
+    if let Some(ref keystore) = args.keystore {
+        config.keystore_path = Some(keystore.clone());
+    }
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!("Invalid configuration: {e}"))?;
+
+    config.verify_policy = config.verify_policy.to_ascii_lowercase();
+    let policy = parse_verify_policy(&config.verify_policy)?;
+    Ok((config, policy))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -109,27 +145,9 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Starting template-dtnpm-app daemon");
 
-    let mut config = load_config(args.config.as_deref())?;
-    if let Some(svc) = args.service {
-        config.service_name = svc;
-    }
-    if args.allow_unauthenticated {
-        config.allow_unauthenticated = true;
-    }
+    let (config, policy) = resolve_config(&args)?;
 
-    let policy_str = if !args.verify_policy.is_empty() {
-        args.verify_policy.as_str()
-    } else {
-        config.verify_policy.as_str()
-    };
-    let policy = match policy_str.to_ascii_lowercase().as_str() {
-        "warn" => VerifyPolicy::Warn,
-        "ignore" => VerifyPolicy::Ignore,
-        _ => VerifyPolicy::Strict,
-    };
-
-    let keystore_path = args.keystore.or(config.keystore_path.clone());
-    let keystore = if let Some(ref path) = keystore_path {
+    let keystore = if let Some(ref path) = config.keystore_path {
         KeyStore::load_file(path)
             .map_err(|e| anyhow::anyhow!("Failed to load keystore from {}: {e}", path.display()))?
     } else {
@@ -181,6 +199,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn test_resolve_bearer_token() {
@@ -194,5 +213,132 @@ mod tests {
         let empty_path = dir.path().join("empty.token");
         std::fs::write(&empty_path, "   \n").unwrap();
         assert!(resolve_bearer_token(None, Some(&empty_path)).is_err());
+    }
+
+    #[test]
+    fn test_verify_policy_omitted_preserves_config_override() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // TOML config specifying verify-policy = "warn"
+        let toml_path = dir.path().join("config.toml");
+        std::fs::write(&toml_path, "verify-policy = \"warn\"\n")?;
+
+        let args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            toml_path.as_os_str(),
+        ])?;
+        assert!(args.verify_policy.is_none());
+
+        let (config, policy) = resolve_config(&args)?;
+        assert_eq!(config.verify_policy, "warn");
+        assert_eq!(policy, VerifyPolicy::Warn);
+
+        // YAML config specifying verify-policy: ignore
+        let yaml_path = dir.path().join("config.yaml");
+        std::fs::write(&yaml_path, "verify-policy: ignore\n")?;
+
+        let yaml_args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            yaml_path.as_os_str(),
+        ])?;
+        assert!(yaml_args.verify_policy.is_none());
+
+        let (yaml_config, yaml_policy) = resolve_config(&yaml_args)?;
+        assert_eq!(yaml_config.verify_policy, "ignore");
+        assert_eq!(yaml_policy, VerifyPolicy::Ignore);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_policy_defaults_to_strict_when_omitted_everywhere() -> anyhow::Result<()> {
+        // 1. Neither --config nor --verify-policy supplied
+        let mut no_cfg_args = Args::try_parse_from(["template-dtnpm-app"])?;
+        assert!(no_cfg_args.verify_policy.is_none());
+        // Isolate from any ambient DTN_APP_CONFIG environment variable.
+        no_cfg_args.config = None;
+
+        let (default_config, default_policy) = resolve_config(&no_cfg_args)?;
+        assert_eq!(default_config.verify_policy, "strict");
+        assert_eq!(default_policy, VerifyPolicy::Strict);
+
+        // 2. Config file supplied without verify-policy field, and --verify-policy omitted
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("minimal.toml");
+        std::fs::write(&cfg_path, "service-name = \"custom-svc\"\n")?;
+
+        let cfg_args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            cfg_path.as_os_str(),
+        ])?;
+        assert!(cfg_args.verify_policy.is_none());
+
+        let (config, policy) = resolve_config(&cfg_args)?;
+        assert_eq!(config.service_name, "custom-svc");
+        assert_eq!(config.verify_policy, "strict");
+        assert_eq!(policy, VerifyPolicy::Strict);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_policy_cli_overrides_config() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cfg_path = dir.path().join("warn.toml");
+        std::fs::write(&cfg_path, "verify-policy = \"warn\"\n")?;
+
+        // Explicit --verify-policy strict overrides config-file "warn"
+        let args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            cfg_path.as_os_str(),
+            OsStr::new("--verify-policy"),
+            OsStr::new("strict"),
+        ])?;
+        assert_eq!(args.verify_policy.as_deref(), Some("strict"));
+
+        let (config, policy) = resolve_config(&args)?;
+        assert_eq!(config.verify_policy, "strict");
+        assert_eq!(policy, VerifyPolicy::Strict);
+
+        // Case-insensitive CLI override
+        let upper_args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            cfg_path.as_os_str(),
+            OsStr::new("--verify-policy"),
+            OsStr::new("STRICT"),
+        ])?;
+        let (upper_config, upper_policy) = resolve_config(&upper_args)?;
+        assert_eq!(upper_config.verify_policy, "strict");
+        assert_eq!(upper_policy, VerifyPolicy::Strict);
+
+        // Explicit --verify-policy warn overrides config-file "strict"
+        let strict_path = dir.path().join("strict.toml");
+        std::fs::write(&strict_path, "verify-policy = \"strict\"\n")?;
+        let warn_args = Args::try_parse_from([
+            OsStr::new("template-dtnpm-app"),
+            OsStr::new("--config"),
+            strict_path.as_os_str(),
+            OsStr::new("--verify-policy"),
+            OsStr::new("warn"),
+        ])?;
+        let (warn_config, warn_policy) = resolve_config(&warn_args)?;
+        assert_eq!(warn_config.verify_policy, "warn");
+        assert_eq!(warn_policy, VerifyPolicy::Warn);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_policy_rejects_invalid_values() {
+        assert!(
+            Args::try_parse_from(["template-dtnpm-app", "--verify-policy", "invalid"]).is_err()
+        );
+        assert!(Args::try_parse_from(["template-dtnpm-app", "--verify-policy", ""]).is_err());
+        assert!(parse_verify_policy("invalid").is_err());
     }
 }
