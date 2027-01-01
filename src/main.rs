@@ -1,11 +1,15 @@
 use clap::Parser;
 use dtnpm_core::cli_security::{KeyStore, VerifyPolicy};
+use dtnpm_core::secure_fs::{
+    DEFAULT_MAX_TOKEN_FILE_BYTES, open_regular_nofollow, resolve_cli_token, warn_if_permissive_mode,
+};
+use dtnpm_core::{ExposeSecret, SecretString};
 use hardy_bpa::bpa::BpaRegistration;
 use hardy_bpv7::eid::Service;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use template_dtnpm_app::{AppConfig, AppService};
-use tracing::{info, warn};
+use tracing::info;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,7 +32,7 @@ struct Args {
 
     /// Direct bearer token string (deprecated; prefer --token-file to avoid /proc leaks)
     #[arg(long, env = "DTN_HDY_TOKEN")]
-    token: Option<String>,
+    token: Option<SecretString>,
 
     /// Optional configuration file path (YAML or TOML)
     #[arg(short, long, env = "DTN_APP_CONFIG")]
@@ -56,23 +60,21 @@ struct Args {
 }
 
 fn resolve_bearer_token(
-    inline_token: Option<String>,
+    inline_token: Option<SecretString>,
     token_file: Option<&Path>,
-) -> anyhow::Result<Option<String>> {
-    if let Some(path) = token_file {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read token file {}: {e}", path.display()))?;
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Token file {} is empty", path.display());
-        }
-        return Ok(Some(trimmed));
-    }
-    if let Some(tok) = inline_token.as_ref().filter(|t| !t.trim().is_empty()) {
-        warn!("Passing token via CLI argument is deprecated for security; prefer --token-file");
-        return Ok(Some(tok.clone()));
-    }
-    Ok(None)
+) -> anyhow::Result<Option<SecretString>> {
+    resolve_cli_token(inline_token, token_file, DEFAULT_MAX_TOKEN_FILE_BYTES)
+}
+
+fn load_keystore(path_opt: Option<&Path>) -> anyhow::Result<KeyStore> {
+    let Some(path) = path_opt else {
+        return Ok(KeyStore::empty());
+    };
+    let _ = open_regular_nofollow(path)
+        .map_err(|e| anyhow::anyhow!("Failed to open keystore file {}: {e}", path.display()))?;
+    warn_if_permissive_mode(path, "Keystore file");
+    KeyStore::load_file(path)
+        .map_err(|e| anyhow::anyhow!("Failed to load keystore from {}: {e}", path.display()))
 }
 
 fn load_config(path_opt: Option<&Path>) -> anyhow::Result<AppConfig> {
@@ -147,12 +149,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (config, policy) = resolve_config(&args)?;
 
-    let keystore = if let Some(ref path) = config.keystore_path {
-        KeyStore::load_file(path)
-            .map_err(|e| anyhow::anyhow!("Failed to load keystore from {}: {e}", path.display()))?
-    } else {
-        KeyStore::empty()
-    };
+    let keystore = load_keystore(config.keystore_path.as_deref())?;
 
     let bearer_token = resolve_bearer_token(args.token, args.token_file.as_deref())?;
     let grpc_addr = format!("http://127.0.0.1:{}", args.port);
@@ -165,9 +162,12 @@ async fn main() -> anyhow::Result<()> {
         "Connecting to BPA daemon"
     );
 
-    let (remote_bpa, _grpc_guard) =
-        dtnpm_core::create_remote_bpa(&grpc_addr, bearer_token.as_deref(), args.socket.as_deref())
-            .map_err(|e| anyhow::anyhow!("Failed to initialize BPA connection: {e}"))?;
+    let (remote_bpa, _grpc_guard) = dtnpm_core::create_remote_bpa(
+        &grpc_addr,
+        bearer_token.as_ref().map(ExposeSecret::expose_secret),
+        args.socket.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to initialize BPA connection: {e}"))?;
 
     let service_id = if let Ok(num) = config.service_name.parse::<u32>() {
         Service::Ipn(num)
@@ -202,17 +202,58 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn test_resolve_bearer_token() {
-        let dir = tempfile::tempdir().unwrap();
+    fn test_resolve_bearer_token() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
         let tok_path = dir.path().join("secret.token");
-        std::fs::write(&tok_path, "  my-secret-token  \n").unwrap();
+        std::fs::write(&tok_path, "  my-secret-token  \n")?;
 
-        let resolved = resolve_bearer_token(None, Some(&tok_path)).unwrap();
-        assert_eq!(resolved.as_deref(), Some("my-secret-token"));
+        let resolved = resolve_bearer_token(None, Some(&tok_path))?;
+        assert_eq!(
+            resolved.as_ref().map(ExposeSecret::expose_secret),
+            Some("my-secret-token")
+        );
+        let dbg_tok = format!("{resolved:?}");
+        assert!(!dbg_tok.contains("my-secret-token"));
+        assert!(dbg_tok.contains("REDACTED"));
 
         let empty_path = dir.path().join("empty.token");
-        std::fs::write(&empty_path, "   \n").unwrap();
+        std::fs::write(&empty_path, "   \n")?;
         assert!(resolve_bearer_token(None, Some(&empty_path)).is_err());
+
+        let oversized_path = dir.path().join("oversized.token");
+        std::fs::write(&oversized_path, "a".repeat(4097))?;
+        assert!(resolve_bearer_token(None, Some(&oversized_path)).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.token");
+            std::os::unix::fs::symlink(&tok_path, &link_path)?;
+            assert!(resolve_bearer_token(None, Some(&link_path)).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_args_debug_redacts_token_and_keystore_rejects_symlink() -> anyhow::Result<()> {
+        let secret = "app-secret-bearer-token-98765";
+        let args = Args::try_parse_from(["template-dtnpm-app", "--token", secret])?;
+        let dbg = format!("{args:?}");
+        assert!(!dbg.contains(secret));
+        assert!(dbg.contains("REDACTED"));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            let real = dir.path().join("keystore.toml");
+            let link = dir.path().join("keystore-link.toml");
+            std::fs::write(&real, "keys = []\n")?;
+            std::os::unix::fs::symlink(&real, &link)?;
+            assert!(load_keystore(Some(&real)).is_ok());
+            assert!(load_keystore(Some(&link)).is_err());
+        }
+
+        Ok(())
     }
 
     #[test]
